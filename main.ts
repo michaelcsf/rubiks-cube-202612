@@ -167,12 +167,20 @@ function permutationRank(p) {
   return rank;
 }
 function permutation(n, rank) {
-  const digits = new Uint8Array(n), pool = list(n, i => i);
-  for (let k = 1; k <= n; k++) {
-    digits[n - k] = rank % k;
-    rank = Math.floor(rank / k);
+  const digits = new Uint8Array(n), result = new Array(n);
+  for(let k=2;k<=n;k++) {
+    digits[n-k]=rank%k;
+    rank=Math.floor(rank/k);
   }
-  return Array.from(digits, d => pool.splice(d, 1)[0]);
+  let mask=(1<<n)-1;
+  for(let i=0;i<n;i++) {
+    let bits=mask;
+    for(let k=digits[i];k;k--) bits &= bits-1;
+    const bit=bits & -bits;
+    result[i]=31-Math.clz32(bit);
+    mask ^= bit;
+  }
+  return result;
 }
 const pop = new Uint8Array(4096);
 for (let x = 1; x < 4096; x++)
@@ -389,12 +397,30 @@ function symCoordinates() {
   return { rawClass, representatives, stabilizers, twistSym };
 }
 const { rawClass, representatives, stabilizers, twistSym } = symCoordinates();
-const BITS = 4, PER_WORD = 8, MASK = 15;
-const ROW_WORDS = Math.ceil(2187 / PER_WORD), STRIDE = ROW_WORDS * PER_WORD;
-const full = new Uint32Array(64430 * ROW_WORDS).fill(0xffffffff);
-function packed(i) { return (full[i >>> 3] >>> ((i & 7) << 2)) & MASK; }
-function put(i, v) {
-  full[Math.floor(i / PER_WORD)] ^= (MASK ^ v) << ((i % PER_WORD) * BITS);
+const symMove = symmetries.map(s => allMoves.map(m => 3 * FACES.indexOf(s.faceNames[faceOf[m]]) + (s.sign < 0 ? 2 - m % 3 : m % 3)));
+const undoSymMove = symMove.map(a => allMoves.map(m => a.indexOf(m)));
+const symProduct = symMove.map(a => symMove.map(b => symMove.findIndex(c => allMoves.every(m => c[m] === a[b[m]]))));
+const symInverse = symMove.map(a => symMove.findIndex(b => allMoves.every(m => a[b[m]] === m)));
+// Two bits distinguish the outer rings. The inner six layers and the root use
+// an exact sparse lookup, keeping every bound through eight lossless.
+const STRIDE = 2192, bands = new Uint32Array(64430 * STRIDE / 16);
+const inner = new Uint32Array(1 << 18);
+function band(i) { return (bands[i >>> 4] >>> ((i & 15) * 2)) & 3; }
+function packed(i) {
+  const b = band(i);
+  if (b !== 3) return 9 - b;
+  let p = Math.imul(i, 0x9e3779b1) >>> 14;
+  while (!inner[p] || (inner[p] >>> 3) !== i) p = (p + 1) & (inner.length - 1);
+  return (inner[p] & 7) - 1;
+}
+function put(i, depth) {
+  const b = Math.min(3, 9 - depth);
+  bands[i >>> 4] |= b << ((i & 15) * 2);
+  if (b === 3) {
+    let p = Math.imul(i, 0x9e3779b1) >>> 14;
+    while (inner[p]) p = (p + 1) & (inner.length - 1);
+    inner[p] = i * 8 + depth + 1;
+  }
 }
 // A sorted frontier keeps the eighteen row transitions hot while expanding
 // all twists in a row. Only layers through seven need to be retained.
@@ -425,7 +451,7 @@ function buildPhaseOne() {
       }
       for (let m = 0; m < 18; m++) {
         const row = destRow[m], tw = movedTwist[twistMap[m]+t], dest = row+tw;
-        if (packed(dest) !== MASK) continue;
+        if (band(dest)) continue;
         put(dest, depth);
         if (depth < 8) shellCodes[count++] = dest;
         let stabilizer = stabilizers[Math.floor(row / STRIDE)] & ~1;
@@ -433,7 +459,7 @@ function buildPhaseOne() {
           const sym = 31 - Math.clz32(stabilizer & -stabilizer);
           stabilizer &= stabilizer-1;
           const equivalent = row + twistSym[sym*2187+tw];
-          if (packed(equivalent) !== MASK) continue;
+          if (band(equivalent)) continue;
           put(equivalent, depth);
           if (depth < 8) shellCodes[count++] = equivalent;
         }
@@ -448,7 +474,7 @@ function buildPhaseOne() {
 buildPhaseOne();
 function value1(t, f, s) {
   const cs = rawClass[(s << 11) + f];
-  return Math.min(9, packed((cs >> 4) * STRIDE + twistSym[(cs & 15) * 2187 + t]));
+  return packed((cs >> 4) * STRIDE + twistSym[(cs & 15) * 2187 + t]);
 }
 function rightAction(view) {
   if (view.action)
@@ -618,9 +644,11 @@ for (let i = 0; i < 11880; i++) {
       groupSym[(s * 3 + h) * 11880 + i] = groupOf(out, 0);
     }
 }
+const quadSym = new Uint16Array(cpSym.length);
+for(let i=0;i<cpSym.length;i++) quadSym[i]=quad[cpSym[i]];
 const swapUD = symmetries.map(s => s.faceNames[0] === 'D');
 function shellEdges(sym, slot, mid) {
-  const u = groupSym[(sym*3)*11880 + wu[slot]], d = groupSym[(sym*3+1)*11880 + wd[slot]];
+  const u = groupSym[(sym*3)*11880 + (pieces[slot*2+1] >>> 16)], d = groupSym[(sym*3+1)*11880 + (pieces[slot*2+1] & 65535)];
   return eightEdges(swapUD[sym] ? d : u, swapUD[sym] ? u : d, mid);
 }
 // Retain distinct cubie permutations for each phase-one coordinate.
@@ -660,54 +688,70 @@ for (let c = 0; c < 64430; c++) {
     }
   }
 }
+const rowMeta = new Uint32Array(64430), fingerprint = new Int32Array(64430);
+let usefulRows=0;
+for(let c=0;c<64430;c++) {
+  rowMeta[c]=rowStart[c]*4096+rowStart[c+1]-rowStart[c];
+  for(let n=rowStart[c];n<rowStart[c+1];n++) fingerprint[c]|=1<<twists[n];
+}
+for(const rs of rawClass) if(blockBase[rs>>4]) usefulRows++;
+const activeRows=new Uint32Array(usefulRows);
+for(let r=0,i=0;r<rawClass.length;r++) if(blockBase[rawClass[r]>>4]) activeRows[i++]=r;
 function rankBit(block, t) {
   const b = member[block] & ((1 << (t & 31)) - 1);
   return ranks[block] + pop[b & 4095] + pop[(b >>> 12) & 4095] + pop[b >>> 24];
 }
 function shellIndex(c, t) { return rankBit(blockBase[c] + (t >> 5), t); }
-const symMove = symmetries.map(s => allMoves.map(m => 3 * FACES.indexOf(s.faceNames[faceOf[m]]) + (s.sign < 0 ? 2 - m % 3 : m % 3)));
-const undoSymMove = symMove.map(a => allMoves.map(m => a.indexOf(m)));
-const symProduct = symMove.map(a => symMove.map(b => symMove.findIndex(c => allMoves.every(m => c[m] === a[b[m]]))));
-const symInverse = symMove.map(a => symMove.findIndex(b => allMoves.every(m => a[b[m]] === m)));
 const words = new Uint32Array(shellSize * VARIANTS);
-const wordLength = new Uint8Array(words.length);
-const wc = new Uint16Array(words.length), wu = new Uint16Array(words.length), wd = new Uint16Array(words.length), wm = new Uint16Array(words.length);
+const wordLength = new Uint8Array(words.length), counts = new Uint8Array(shellSize);
+const pieces = new Uint32Array(words.length * 2);
 const ou = groupOf(new Cube().ep, 0), od = groupOf(new Cube().ep, 1);
-wu[0] = ou;
-wd[0] = od;
+pieces[1] = (ou << 16) | od;
+counts[0] = 1;
 function buildWords() {
   words[0] = 1;
   const path = new Uint8Array(RADIUS);
+  // The half rotation about R fixes the first R move. Sort commuting opposite
+  // faces in its image and keep the lexicographically first path in the orbit.
+  const mirror = symMove.find((moves, i) => i !== 0 && moves[3] === 3);
+  function firstInOrbit(n, final) {
+    let i=0;
+    while(i<n) {
+      const start=i, face=faceOf[path[i++]];
+      if(i<n && Math.abs(faceOf[path[i]]-face)===3) i++;
+      if(!final && i===n) return true;
+      let a=mirror[path[start]], b=i-start===2?mirror[path[start+1]]:-1;
+      if(b>=0 && b<a) [a,b]=[b,a];
+      if(path[start]!==a) return path[start]<a;
+      if(b>=0 && path[start+1]!==b) return path[start+1]<b;
+    }
+    return true;
+  }
   function dfs(t, f, s, last, depth, goal, cp, up, down, mid) {
+    if (depth === 4 && !firstInOrbit(depth, depth === goal)) return;
     if (depth === goal) {
       const cs = rawClass[(s << 11) + f], c = cs >> 4, canon = cs & 15;
       let st = stabilizers[c];
       while (st) {
         const j = 31 - Math.clz32(st & -st);
         st &= st - 1;
-        const sym = symProduct[j][canon], tw = twistSym[sym * 2187 + t], base = shellIndex(c, tw) * VARIANTS;
-        if (words[base + VARIANTS - 1])
+        const sym = symProduct[j][canon], tw = twistSym[sym * 2187 + t], bucket = shellIndex(c, tw), base = bucket*VARIANTS, count = counts[bucket];
+        if (count === VARIANTS)
           continue;
         const corner = cpSym[sym * 40320 + cp], middle = groupSym[(sym * 3 + 2) * 11880 + mid];
         const u = groupSym[(sym * 3) * 11880 + up], d = groupSym[(sym * 3 + 1) * 11880 + down];
         const upper = swapUD[sym] ? d : u, lower = swapUD[sym] ? u : d;
-        for (let k = base; k < base + VARIANTS; k++) {
-          if (words[k]) {
-            if (wc[k] === corner && wm[k] === middle && wu[k] === upper && wd[k] === lower)
-              break;
-            continue;
-          }
-          let code = 1;
-          for (let z = 0; z < depth; z++)
-            code = 18 * code + symMove[sym][inverseMove(path[z])];
-          words[k] = code;
-          wordLength[k] = depth;
-          wc[k] = corner;
-          wm[k] = middle;
-          wu[k] = upper;
-          wd[k] = lower;
-          break;
-        }
+        const cm = (corner << 16 | middle) >>> 0, ud = (upper << 16 | lower) >>> 0;
+        let k = base;
+        while (k < base+count && (pieces[k*2] !== cm || pieces[k*2+1] !== ud)) k++;
+        if (k < base+count) continue;
+        let code = 1;
+        for (let z=0; z<depth; z++) code = code*18 + symMove[sym][inverseMove(path[z])];
+        words[k] = code;
+        wordLength[k] = depth;
+        pieces[k*2] = cm;
+        pieces[k*2+1] = ud;
+        counts[bucket] = count+1;
       }
       return;
     }
@@ -774,6 +818,28 @@ function smallSphere(maxDepth) {
   return { rows, entries, t, dist };
 }
 const short = smallSphere(SMALL_DEPTH);
+// The final two turns of the extended side are common to every twist in
+// an edge row. Precompute their actions once and scan each row as a batch.
+const pairs = [];
+for (const m of allMoves)
+  for (const n of nextMoves[faceOf[m]]) pairs.push([m, n]);
+const pairCount = pairs.length;
+function pairSteps(move, size) {
+  const table = new Uint16Array(size * pairCount);
+  for (let x = 0; x < size; x++) {
+    for (let p = 0; p < pairCount; p++) {
+      const [m, n] = pairs[p];
+      table[x * pairCount + p] = move[move[x * 18 + m] * 18 + n];
+    }
+  }
+  return table;
+}
+const pairT = pairSteps(twistMove, 2187), pairF = pairSteps(flipMove, 2048), pairS = pairSteps(sliceMove, 495);
+const shortStarts = [];
+for (let j = 0; j < short.rows.length; j++)
+  if (!j || short.rows[j] !== short.rows[j - 1]) shortStarts.push(j);
+shortStarts.push(short.rows.length);
+
 // Complete any subgroup position in a fixed number of table lookups. First
 // solve the edges. The remaining even corner permutation is in a group of
 // order 20,160 generated by short words which leave every edge fixed.
@@ -1013,44 +1079,50 @@ function solve(cube) {
         inv[a.t[t]] = t;
       const forward = twistActionMap(a.t), backward = twistActionMap(inv);
       let probes = 0, tested = 0;
-      scan: for (let raw = 0; raw < rawClass.length; raw++) {
+      const projectedSlice=Uint32Array.from({length:495},(_,sl)=>Math.floor(a.g[sl*24]/24)*2048);
+      scan: for (let ix=0;ix<activeRows.length;ix++) {
+        const raw=activeRows[ix];
         const sl = raw >> 11, f = raw & 2047;
         const ra = rawClass[raw], ca = ra >> 4, sa = ra & 15;
-        const rb = rawClass[(Math.floor(a.g[sl * 24] / 24) << 11) + a.f[f]], cb = rb >> 4, sb = rb & 15;
-        const la = rowStart[ca], lb = rowStart[cb], na = rowStart[ca + 1] - la, nb = rowStart[cb + 1] - lb;
+        const rb = rawClass[projectedSlice[sl]+a.f[f]], cb = rb >> 4, sb = rb & 15;
+        const ma=rowMeta[ca], mb=rowMeta[cb], la=ma>>>12, lb=mb>>>12, na=ma&4095, nb=mb&4095;
         if (!na || !nb)
           continue;
         const normal = na <= nb, near = normal ? la : lb, far = normal ? cb : ca;
         const map = normal ? forward : backward, off = (normal ? 16 * sa + sb : 16 * sb + sa) * 2187;
-        const end = near + Math.min(na, nb), blockRow = blockBase[far];
+        const end = near + Math.min(na, nb), blockRow = blockBase[far], filter=fingerprint[far];
         for (let n = near; n < end; n++) {
           if (++tested > (limit <= 16 ? 2100000 : 4100000))
             break scan;
           const t = map[off + twists[n]];
+          if (!(filter & (1<<t))) continue;
           const block = blockRow + (t >> 5);
           if (!(member[block] & (1 << (t & 31))))
             continue;
           const other = rankBit(block, t);
-          const ai = (normal ? n : other) * VARIANTS, bi = (normal ? other : n) * VARIANTS;
-          for (let ja = ai; ja < ai + VARIANTS && words[ja]; ja++) {
+          const ai = (normal ? n : other)*VARIANTS, bi = (normal ? other : n)*VARIANTS;
+          const ea = ai + counts[ai / VARIANTS], eb = bi + counts[bi / VARIANTS];
+          for (let ja = ai; ja < ea; ja++) {
             const ka = wordLength[ja], rotA = symInverse[sa], rotB = symInverse[sb];
-            const cc = a.c[cpSym[rotA * 40320 + wc[ja]]];
-            const mm = a.g[groupSym[(rotA * 3 + 2) * 11880 + wm[ja]]];
+            const cc = a.c[cpSym[rotA * 40320 + (pieces[ja*2] >>> 16)]];
+            const mm = a.g[groupSym[(rotA * 3 + 2) * 11880 + (pieces[ja*2] & 65535)]];
+            const qrow = quad[cc] * 1680, qb = rotB*40320;
             let ae = -1;
-            for (let jb = bi; jb < bi + VARIANTS && words[jb]; jb++) {
+            for (let jb = bi; jb < eb; jb++) {
               if (++probes > 2100000)
                 break scan;
               const kb = wordLength[jb], remaining = limit - 1 - ka - kb;
               if (remaining < 0)
                 continue;
-              const bc = cpSym[rotB * 40320 + wc[jb]];
-              if (quadDist[quad[cc] * 1680 + quad[bc]] > remaining) continue;
+              const cpIndex = qb + (pieces[jb*2] >>> 16);
+              if (quadDist[qrow + quadSym[cpIndex]] > remaining) continue;
+              const bc = cpSym[cpIndex];
               const c = relative8(cc, bc);
-              const bm = groupSym[(rotB * 3 + 2) * 11880 + wm[jb]], g = relative4[(mm % 24) * 24 + bm % 24];
+              const bm = groupSym[(rotB * 3 + 2) * 11880 + (pieces[jb*2] & 65535)], g = relative4[(mm % 24) * 24 + bm % 24];
               if (cornerMid[c * 24 + g] > remaining)
                 continue;
               if (ae < 0) {
-                const ua = groupSym[(rotA * 3) * 11880 + wu[ja]], da = groupSym[(rotA * 3 + 1) * 11880 + wd[ja]];
+                const ua = groupSym[(rotA * 3) * 11880 + (pieces[ja*2+1] >>> 16)], da = groupSym[(rotA * 3 + 1) * 11880 + (pieces[ja*2+1] & 65535)];
                 ae = eightEdges(a.g[swapUD[rotA] ? da : ua], a.g[swapUD[rotA] ? ua : da], mm);
               }
               const e = relative8(ae, shellEdges(rotB, jb, bm));
@@ -1077,8 +1149,9 @@ function solve(cube) {
   }
   // Resume each reduction depth and view at its next short-side root.
   const cursor = new Uint32Array(6 * (MAX_REDUCTION - 10));
+  const sweepCursor = views.map(() => ({ row: 0, pair: 0, offset: 0 }));
   if (limit > 16) tighten(limit >= 18 ? 230000 : 150000, 16);
-  return { tailSearch, get length() { return limit; }, answer: () => best, tighten };
+  return { sweep, tailSearch, get length() { return limit; }, answer: () => best, tighten };
 
   // The primary axis must enter phase two at the chosen depth. Both other
   // axes must be able to finish within the remaining total solution length.
@@ -1125,7 +1198,10 @@ function solve(cube) {
     }
     return Math.min(used, budget);
   }
-  function tighten(budgetPerView, stopLength = 14) {
+  function sweep(budget) {
+    tighten(1200000, Math.max(17,limit-1), budget);
+  }
+  function tighten(budgetPerView, stopLength = 14, wide = null) {
     let used = 0;
     if (!budgetPerView || limit <= stopLength) return used;
     const pre = new Uint8Array(16), pa = new Uint8Array(RADIUS), xb = new Uint8Array(RADIUS);
@@ -1145,7 +1221,7 @@ function solve(cube) {
               if (!(member[block] & (1 << (t & 31)))) continue;
               pre[depth] = m;
               if (++effort > quota) break;
-              joinWords(rankBit(block,t)*VARIANTS, sym, ai, sa, depth+1);
+              joinWords((rankBit(block,t)*VARIANTS), sym, ai, sa, depth+1);
             } else {
               if (left <= 9 && value1(nt,nf,ns) >= left) continue;
               pre[depth] = m;
@@ -1157,34 +1233,47 @@ function solve(cube) {
           return;
         }
         const cs = rawClass[(s << 11) + f], cb = cs >> 4, sb = cs & 15;
-        joinWords(shellIndex(cb, twistSym[sb * 2187 + t]) * VARIANTS, sb, ai, sa, depth);
+        joinWords((shellIndex(cb, twistSym[sb * 2187 + t])*VARIANTS), sb, ai, sa, depth);
       }
+      const nearC=new Uint16Array(VARIANTS), nearM=new Uint16Array(VARIANTS);
+      let cachedA=-1,cachedSym=-1;
       function joinWords(bi, sb, ai, sa, depth) {
         const rotA = symInverse[sa], rotB = symInverse[sb];
-        for (let ja = ai; ja < ai + VARIANTS && words[ja]; ja++) {
+        const ea=ai+counts[ai / VARIANTS], eb=bi+counts[bi / VARIANTS];
+        if(cachedA!==ai || cachedSym!==sa) {
+          for(let j=ai;j<ea;j++) {
+            nearC[j-ai]=a.c[cpSym[rotA*40320+(pieces[j*2]>>>16)]];
+            nearM[j-ai]=a.g[groupSym[(rotA*3+2)*11880+(pieces[j*2]&65535)]];
+          }
+          cachedA=ai;cachedSym=sa;
+        }
+        for (let ja = ai; ja < ea; ja++) {
           const ka = wordLength[ja];
-          let cc = a.c[cpSym[rotA * 40320 + wc[ja]]];
-          let mm = a.g[groupSym[(rotA * 3 + 2) * 11880 + wm[ja]]];
+          if(wide && ka>SMALL_DEPTH) break;
+          let cc=nearC[ja-ai];
+          let mm=nearM[ja-ai];
           for (let z = 0; z < depth; z++) {
             const m = pre[z];
             cc = cornerMove[cc * 18 + m];
             mm = groupMove[mm * 18 + m];
           }
+          const qrow = quad[cc] * 1680, qb = rotB*40320;
           let ae = -1;
-          for (let jb = bi; jb < bi + VARIANTS && words[jb]; jb++) {
-            if (++effort > quota)
-              return;
+          for (let jb = bi; jb < eb; jb++) {
+            if (effort >= quota) return;
+            effort++;
             const kb = wordLength[jb], remaining = limit - 1 - depth - ka - kb;
             if (remaining < 0)
               continue;
-            const bc = cpSym[rotB * 40320 + wc[jb]];
-              if (quadDist[quad[cc] * 1680 + quad[bc]] > remaining) continue;
-              const c = relative8(cc, bc);
-            const bm = groupSym[(rotB * 3 + 2) * 11880 + wm[jb]], g = relative4[(mm % 24) * 24 + bm % 24];
+            const cpIndex = qb + (pieces[jb*2] >>> 16);
+            if (quadDist[qrow + quadSym[cpIndex]] > remaining) continue;
+            const bc = cpSym[cpIndex];
+            const c = relative8(cc, bc);
+            const bm = groupSym[(rotB * 3 + 2) * 11880 + (pieces[jb*2] & 65535)], g = relative4[(mm % 24) * 24 + bm % 24];
             if (cornerMid[c * 24 + g] > remaining)
               continue;
             if (ae < 0) {
-              const ua = groupSym[(rotA * 3) * 11880 + wu[ja]], da = groupSym[(rotA * 3 + 1) * 11880 + wd[ja]];
+              const ua = groupSym[(rotA * 3) * 11880 + (pieces[ja*2+1] >>> 16)], da = groupSym[(rotA * 3 + 1) * 11880 + (pieces[ja*2+1] & 65535)];
               let u = a.g[swapUD[rotA] ? da : ua], d = a.g[swapUD[rotA] ? ua : da];
               for (let z = 0; z < depth; z++) {
                 const m = pre[z];
@@ -1209,6 +1298,47 @@ function solve(cube) {
           }
         }
       }
+      if (wide) {
+        if (wide.tests <= 0 || wide.probes <= 0) break;
+        quota = Math.min(quota, wide.probes);
+        const testLimit = Math.min(12000000, wide.tests);
+        const mapped = new Uint32Array(2187);
+        const pos = sweepCursor[v.index];
+        let tests = 0;
+        while (pos.row < shortStarts.length - 1 && effort < quota && tests < testLimit && limit > stopLength) {
+          const start = shortStarts[pos.row], end = shortStarts[pos.row + 1], raw = short.rows[start];
+          const ff = a.f[raw & 2047] * pairCount;
+          const ss = Math.floor(a.g[(raw >> 11) * 24] / 24) * pairCount;
+          for (let j = start; j < end; j++) mapped[j - start] = a.t[short.t[j]] * pairCount;
+          while (pos.pair < pairCount && effort < quota && tests < testLimit && limit > stopLength) {
+            const p = pos.pair;
+            const rs = rawClass[(pairS[ss + p] << 11) + pairF[ff + p]];
+            const sym = rs & 15, base = blockBase[rs >> 4];
+            if (base) {
+              pre[0] = pairs[p][0];
+              pre[1] = pairs[p][1];
+              while (start + pos.offset < end && tests < testLimit && effort < quota && limit > stopLength) {
+                const offset = pos.offset++;
+                tests++;
+                const t = twistSym[sym * 2187 + pairT[mapped[offset] + p]], block = base + (t >> 5);
+                if (!(member[block] & (1 << (t & 31)))) continue;
+                const key = short.entries[start + offset];
+                joinWords(rankBit(block, t) * VARIANTS, sym, (key >> 4) * VARIANTS, key & 15, 2);
+              }
+              if (start + pos.offset < end) break;
+            }
+            pos.offset = 0;
+            pos.pair++;
+          }
+          if (pos.pair < pairCount) break;
+          pos.pair = 0;
+          pos.row++;
+        }
+        wide.tests -= tests;
+        wide.probes -= Math.min(effort, quota);
+        used += Math.min(quota, effort);
+        continue;
+      }
       for (let total = 11; total <= MAX_REDUCTION; total++) {
         const budget = budgetPerView;
         const allowance = Math.floor(budget / (MAX_REDUCTION - 10));
@@ -1220,7 +1350,18 @@ function solve(cube) {
           if (left <= RADIUS)
             continue;
           const raw = short.rows[j], t = a.t[short.t[j]], f = a.f[raw & 2047], s = Math.floor(a.g[(raw >> 11) * 24] / 24);
-          const h = value1(t, f, s);
+          let h = value1(t, f, s);
+          // An unvisited entry bounds distance from below. Resolve the ninth
+          // layer only where it changes admission to this rescue depth.
+          if (stopLength === 17 && h === 9 && (left === 9 || left >= 12)) {
+            h = 10;
+            for (let m = 0; m < 18; m++) {
+              if (value1(twistMove[t*18+m], flipMove[f*18+m], sliceMove[s*18+m]) === 8) {
+                h = 9;
+                break;
+              }
+            }
+          }
           if (h > left || left - h > 2)
             continue;
           const key = short.entries[j];
@@ -1244,20 +1385,40 @@ const cases = readdirSync(input).sort().map(id => {
 });
 // Stable sorting preserves input ID order for equal lengths.
 const priority = cases.slice().sort((a, b) => b.search.length - a.search.length);
-// Each normalized asymmetric unit buys one probe in each of six views.
+// Assign the long incumbents first. Pair tests, permutation probes and
+// tail-search expansions have separate deterministic set-wide budgets.
 let pool = cases.length * 240000, tailPool = cases.length * 580000;
-const weight = n => n >= 19 ? 5 : n === 18 ? 2 : n === 17 ? 0.65 : 0;
-for (let i=0; i<priority.length; i++) {
-  const search = priority[i].search, w = weight(search.length);
-  if (!w) continue;
-  const rest = priority.slice(i).reduce((n,item) => n + weight(item.search.length),0);
-  const share = Math.min(1900000,Math.floor(pool*w/rest));
-  pool -= search.tighten(share, 16) / 6;
+const sweepPool = { tests: cases.length * 3200000, probes: cases.length * 220000 };
+function sweepWithShare(search, tests, probes) {
+  const budget = { tests: Math.min(tests, sweepPool.tests), probes: Math.min(probes, sweepPool.probes) };
+  if (budget.tests <= 0 || budget.probes <= 0) return;
+  const initialTests = budget.tests, initialProbes = budget.probes;
+  search.sweep(budget);
+  sweepPool.tests -= initialTests - budget.tests;
+  sweepPool.probes -= initialProbes - budget.probes;
+}
+const longCases = priority.filter(item => item.search.length >= 18);
+for (let i = 0; i < longCases.length; i++) {
+  const search = longCases[i].search;
+  const weight = search.length >= 19 ? 2 : 1;
+  const remaining = longCases.slice(i).reduce((sum, item) => sum + (item.search.length >= 19 ? 2 : 1), 0);
+  const share = Math.floor(pool * weight / remaining);
+  pool -= search.tighten(Math.min(share, 1150000), 17) / 6;
   if (search.length >= 18) {
-    const cap = search.length >= 19 ? 2800000 : 550000;
-    const nodes = Math.min(cap,Math.floor(tailPool*w/rest));
-    tailPool -= search.tailSearch(nodes);
+    const cap = search.length >= 19 ? 3000000 : 900000;
+    tailPool -= search.tailSearch(Math.min(cap, Math.floor(tailPool * weight / remaining)));
+    if (search.length >= 19) sweepWithShare(search, 24000000, 1600000);
   }
+}
+const remainingLong = longCases.filter(item => item.search.length >= 18);
+for (let i = 0; i < remainingLong.length; i++) {
+  const slots = remainingLong.length - i;
+  sweepWithShare(remainingLong[i].search, Math.floor(sweepPool.tests / slots), Math.floor(sweepPool.probes / slots));
+}
+if (longCases.every(item => item.search.length < 18)) {
+  const rest = priority.filter(item => item.search.length === 17);
+  for (let i = 0; i < rest.length; i++)
+    pool -= rest[i].search.tighten(Math.floor(pool / (rest.length - i)), 16) / 6;
 }
 for (const { id, cube, search } of cases) {
   const candidate = search.answer();
