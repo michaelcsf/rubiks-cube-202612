@@ -4,7 +4,7 @@
 // The only external inputs are the kit's cube files and mount paths.
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-const SMALL_DEPTH = 5, MAX_REDUCTION = 14, ASYM_BUDGET = 540000;
+const SMALL_DEPTH = 5, MAX_REDUCTION = 14, ASYM_BUDGET = 390000;
 const JOIN_P2_CAP = 2000;
 const TWO_BUDGET = 130000;
 // Cubie model adapted from the MIT-licensed make.fun kit and cubejs (see LICENSE).
@@ -402,7 +402,7 @@ function packed(i) { return (full[Math.floor(i / PER_WORD)] >>> ((i % PER_WORD) 
 function put(i, v) {
   full[Math.floor(i / PER_WORD)] ^= (MASK ^ v) << ((i % PER_WORD) * BITS);
 }
-// Four-bit distances through depth nine. The unseen residue has lower bound ten.
+// Four-bit distances through depth eight. Every unseen state needs at least nine moves.
 function buildPhaseOne() {
   const destRow = new Uint32Array(18), twistMap = new Int32Array(18);
   const movedTwist = new Uint16Array(18 * 16 * 2187);
@@ -412,7 +412,7 @@ function buildPhaseOne() {
         movedTwist[(16 * m + s) * 2187 + t] = twistSym[s * 2187 + twistMove[t * 18 + m]];
   let done = 1;
   put(0, 0);
-  for (let d = 0; d < 9; d++) {
+  for (let d = 0; d < 8; d++) {
     const next = d + 1;
     const lowBits = 0x11111111;
     const was = done;
@@ -462,7 +462,7 @@ function buildPhaseOne() {
 buildPhaseOne();
 function value1(t, f, s) {
   const cs = rawClass[(s << 11) + f];
-  return Math.min(10, packed((cs >> 4) * STRIDE + twistSym[(cs & 15) * 2187 + t]));
+  return Math.min(9, packed((cs >> 4) * STRIDE + twistSym[(cs & 15) * 2187 + t]));
 }
 function rightAction(view) {
   if (view.action)
@@ -983,7 +983,7 @@ function solve(cube) {
         const map = normal ? forward : backward, off = (normal ? 16 * sa + sb : 16 * sb + sa) * 2187;
         const end = near + Math.min(na, nb), blockRow = blockBase[far];
         for (let n = near; n < end; n++) {
-          if (++tested > 5000000)
+          if (++tested > (limit <= 16 ? 2100000 : 3150000))
             break scan;
           const t = map[off + twists[n]];
           const block = blockRow + (t >> 5);
@@ -995,8 +995,7 @@ function solve(cube) {
             const ka = wordLength[ja], rotA = symInverse[sa], rotB = symInverse[sb];
             const cc = a.c[cpSym[rotA * 40320 + wc[ja]]];
             const mm = a.g[groupSym[(rotA * 3 + 2) * 11880 + wm[ja]]];
-            const ua = groupSym[(rotA * 3) * 11880 + wu[ja]], da = groupSym[(rotA * 3 + 1) * 11880 + wd[ja]];
-            const ae = eightEdges(a.g[swapUD[rotA] ? da : ua], a.g[swapUD[rotA] ? ua : da], mm);
+            let ae = -1;
             for (let jb = bi; jb < bi + VARIANTS && words[jb]; jb++) {
               if (++probes > 1000000)
                 break scan;
@@ -1007,6 +1006,10 @@ function solve(cube) {
               const bm = groupSym[(rotB * 3 + 2) * 11880 + wm[jb]], g = relative4[(mm % 24) * 24 + bm % 24];
               if (cornerMid[c * 24 + g] > remaining)
                 continue;
+              if (ae < 0) {
+                const ua = groupSym[(rotA * 3) * 11880 + wu[ja]], da = groupSym[(rotA * 3 + 1) * 11880 + wd[ja]];
+                ae = eightEdges(a.g[swapUD[rotA] ? da : ua], a.g[swapUD[rotA] ? ua : da], mm);
+              }
               const ub = groupSym[(rotB * 3) * 11880 + wu[jb]], db = groupSym[(rotB * 3 + 1) * 11880 + wd[jb]];
               const be = eightEdges(swapUD[rotB] ? db : ub, swapUD[rotB] ? ub : db, bm), e = relative8(ae, be);
               const lower = Math.max(cornerMid[c * 24 + g], edgeMid[e * 24 + g], edgeCornerSet[e * 70 + cornerSet[c]]);
@@ -1058,16 +1061,12 @@ function solve(cube) {
           const ka = wordLength[ja];
           let cc = a.c[cpSym[rotA * 40320 + wc[ja]]];
           let mm = a.g[groupSym[(rotA * 3 + 2) * 11880 + wm[ja]]];
-          const ua = groupSym[(rotA * 3) * 11880 + wu[ja]], da = groupSym[(rotA * 3 + 1) * 11880 + wd[ja]];
-          let u = a.g[swapUD[rotA] ? da : ua], d = a.g[swapUD[rotA] ? ua : da];
           for (let z = 0; z < depth; z++) {
             const m = pre[z];
             cc = cornerMove[cc * 18 + m];
             mm = groupMove[mm * 18 + m];
-            u = groupMove[u * 18 + m];
-            d = groupMove[d * 18 + m];
           }
-          const ae = eightEdges(u, d, mm);
+          let ae = -1;
           for (let jb = bi; jb < bi + VARIANTS && words[jb]; jb++) {
             if (++effort > quota)
               return;
@@ -1078,6 +1077,16 @@ function solve(cube) {
             const bm = groupSym[(rotB * 3 + 2) * 11880 + wm[jb]], g = relative4[(mm % 24) * 24 + bm % 24];
             if (cornerMid[c * 24 + g] > remaining)
               continue;
+            if (ae < 0) {
+              const ua = groupSym[(rotA * 3) * 11880 + wu[ja]], da = groupSym[(rotA * 3 + 1) * 11880 + wd[ja]];
+              let u = a.g[swapUD[rotA] ? da : ua], d = a.g[swapUD[rotA] ? ua : da];
+              for (let z = 0; z < depth; z++) {
+                const m = pre[z];
+                u = groupMove[u * 18 + m];
+                d = groupMove[d * 18 + m];
+              }
+              ae = eightEdges(u, d, mm);
+            }
             const ub = groupSym[(rotB * 3) * 11880 + wu[jb]], db = groupSym[(rotB * 3 + 1) * 11880 + wd[jb]];
             const be = eightEdges(swapUD[rotB] ? db : ub, swapUD[rotB] ? ub : db, bm), e = relative8(ae, be);
             if (edgeMid[e * 24 + g] > remaining || edgeCornerSet[e * 70 + cornerSet[c]] > remaining)
@@ -1096,8 +1105,9 @@ function solve(cube) {
         }
       }
       for (let total = 11; total <= MAX_REDUCTION; total++) {
-        const allowance = Math.floor(ASYM_BUDGET / (MAX_REDUCTION - 10));
-        quota = Math.min(ASYM_BUDGET, Math.max(effort + allowance, (total - 10) * allowance));
+        const budget = limit <= 16 ? 210000 : ASYM_BUDGET;
+        const allowance = Math.floor(budget / (MAX_REDUCTION - 10));
+        quota = Math.min(budget, Math.max(effort + allowance, (total - 10) * allowance));
         for (let j = 0; j < short.rows.length && effort <= quota; j++) {
           const k = short.dist[j], left = total - k;
           if (left <= RADIUS)
