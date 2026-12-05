@@ -4,9 +4,9 @@
 // The only external inputs are the kit's cube files and mount paths.
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-const SMALL_DEPTH = 5, MAX_REDUCTION = 14, ASYM_BUDGET = 390000;
+const SMALL_DEPTH = 5, MAX_REDUCTION = 15;
 const JOIN_P2_CAP = 2000;
-const TWO_BUDGET = 130000;
+const TWO_BUDGET = 110000;
 // Cubie model adapted from the MIT-licensed make.fun kit and cubejs (see LICENSE).
 const FACES = 'URFDLB';
 // Corners URF, UFL, ULB, UBR, DFR, DLF, DBL, DRB and edges UR, UF, UL, UB, DR, DF, DL, DB, FR, FL, BL, BR, numbered so.
@@ -46,7 +46,6 @@ class Cube {
   clone() {
     return new Cube(this);
   }
-  /** This cube times `m` (a BASIC turn or any cube), restricted to the corners. */
   cornerMultiply(m) {
     const cp = new Array(8);
     const co = new Array(8);
@@ -59,7 +58,6 @@ class Cube {
     this.co = co;
     return this;
   }
-  /** This cube times `m`, restricted to the edges. */
   edgeMultiply(m) {
     const ep = new Array(12);
     const eo = new Array(12);
@@ -72,14 +70,12 @@ class Cube {
     this.eo = eo;
     return this;
   }
-  /** Applies move number `m` (face x 3 + power: power 0 a quarter turn, 1 a half, 2 a counter-quarter). */
   turn(m) {
     const face = BASIC[(m / 3) | 0];
     for (let k = 0; k <= m % 3; k++)
       this.cornerMultiply(face).edgeMultiply(face);
     return this;
   }
-  /** Applies a list of move numbers. */
   apply(moves) {
     for (const m of moves)
       this.turn(m);
@@ -94,7 +90,6 @@ class Cube {
         return false;
     return true;
   }
-  /** The facelet string (the header). */
   toFacelets() {
     const out = new Array(54);
     for (let i = 0; i < 6; i++)
@@ -107,7 +102,6 @@ class Cube {
         out[EDGE_FACELET[i][(n + this.eo[i]) % 2]] = EDGE_COLOR[this.ep[i]][n];
     return out.join('');
   }
-  /** The cube a facelet string names (the header), or null when it names none a cube can be in. */
   static fromFacelets(s) {
     if (typeof s !== 'string' || !/^[URFDLB]{54}$/.test(s))
       return null;
@@ -398,66 +392,58 @@ const { rawClass, representatives, stabilizers, twistSym } = symCoordinates();
 const BITS = 4, PER_WORD = 8, MASK = 15;
 const ROW_WORDS = Math.ceil(2187 / PER_WORD), STRIDE = ROW_WORDS * PER_WORD;
 const full = new Uint32Array(64430 * ROW_WORDS).fill(0xffffffff);
-function packed(i) { return (full[Math.floor(i / PER_WORD)] >>> ((i % PER_WORD) * BITS)) & MASK; }
+function packed(i) { return (full[i >>> 3] >>> ((i & 7) << 2)) & MASK; }
 function put(i, v) {
   full[Math.floor(i / PER_WORD)] ^= (MASK ^ v) << ((i % PER_WORD) * BITS);
 }
-// Four-bit distances through depth eight. Every unseen state needs at least nine moves.
+// A sorted frontier keeps the eighteen row transitions hot while expanding
+// all twists in a row. Only layers through seven need to be retained.
+const shellCodes = new Uint32Array(851311);
 function buildPhaseOne() {
   const destRow = new Uint32Array(18), twistMap = new Int32Array(18);
   const movedTwist = new Uint16Array(18 * 16 * 2187);
   for (let m = 0; m < 18; m++)
     for (let s = 0; s < 16; s++)
       for (let t = 0; t < 2187; t++)
-        movedTwist[(16 * m + s) * 2187 + t] = twistSym[s * 2187 + twistMove[t * 18 + m]];
-  let done = 1;
+        movedTwist[(16*m+s)*2187+t] = twistSym[s*2187+twistMove[t*18+m]];
+  let begin = 0, end = 1;
   put(0, 0);
-  for (let d = 0; d < 8; d++) {
-    const next = d + 1;
-    const lowBits = 0x11111111;
-    const was = done;
-    for (let c = 0; c < 64430; c++) {
-      const raw = representatives[c], f = raw & 2047, sl = raw >> 11;
-      for (let m = 0; m < 18; m++) {
-        const pair = rawClass[(sliceMove[sl * 18 + m] << 11) + flipMove[f * 18 + m]];
-        destRow[m] = (pair >> 4) * STRIDE;
-        twistMap[m] = ((m << 4) + (pair & 15)) * 2187;
+  for (let depth = 1; depth <= 8; depth++) {
+    const layer = shellCodes.subarray(begin, end);
+    layer.sort();
+    let count = end, lastRow = -1;
+    for (const index of layer) {
+      const c = Math.floor(index / STRIDE), t = index - c * STRIDE;
+      if (c !== lastRow) {
+        lastRow = c;
+        const raw = representatives[c], f = raw & 2047, sl = raw >> 11;
+        for (let m = 0; m < 18; m++) {
+          const cs = rawClass[(sliceMove[sl*18+m]<<11)+flipMove[f*18+m]];
+          destRow[m] = (cs >> 4) * STRIDE;
+          twistMap[m] = ((m << 4) + (cs & 15)) * 2187;
+        }
       }
-      const start = c * ROW_WORDS;
-      for (let w = 0; w < ROW_WORDS; w++) {
-        let eq = ~(full[start + w] ^ (lowBits * d));
-        eq &= eq >>> 1;
-        eq &= eq >>> 2;
-        let hits = eq & lowBits;
-        while (hits) {
-          const bit = 31 - Math.clz32(hits & -hits);
-          hits &= hits - 1;
-          const t = w * PER_WORD + bit / BITS;
-          if (t >= 2187)
-            break;
-          for (let m = 0; m < 18; m++) {
-            const off = destRow[m], nt = movedTwist[twistMap[m] + t], idx = off + nt;
-            if (packed(idx) !== MASK)
-              continue;
-            put(idx, next);
-            done++;
-            let st = stabilizers[Math.floor(off / STRIDE)] & ~1;
-            while (st) {
-              const s = 31 - Math.clz32(st & -st);
-              st &= st - 1;
-              const equiv = off + twistSym[s * 2187 + nt];
-              if (packed(equiv) === MASK) {
-                put(equiv, next);
-                done++;
-              }
-            }
-          }
+      for (let m = 0; m < 18; m++) {
+        const row = destRow[m], tw = movedTwist[twistMap[m]+t], dest = row+tw;
+        if (packed(dest) !== MASK) continue;
+        put(dest, depth);
+        if (depth < 8) shellCodes[count++] = dest;
+        let stabilizer = stabilizers[Math.floor(row / STRIDE)] & ~1;
+        while (stabilizer) {
+          const sym = 31 - Math.clz32(stabilizer & -stabilizer);
+          stabilizer &= stabilizer-1;
+          const equivalent = row + twistSym[sym*2187+tw];
+          if (packed(equivalent) !== MASK) continue;
+          put(equivalent, depth);
+          if (depth < 8) shellCodes[count++] = equivalent;
         }
       }
     }
-    if (done === was)
-      throw Error('Incomplete phase-one table');
+    begin = end;
+    end = count;
   }
+  if (end !== shellCodes.length) throw Error('Phase-one sphere size');
+  shellCodes.sort();
 }
 buildPhaseOne();
 function value1(t, f, s) {
@@ -530,7 +516,7 @@ const relative4 = new Uint8Array(576);
 for (let a = 0; a < 24; a++)
   for (let b = 0; b < 24; b++)
     relative4[a * 24 + b] = permutationRank(list(4, i => perms4[a][perms4[b].indexOf(i)]));
-const interleave = new Uint16Array(40320 * 70), standardRank = new Uint16Array(40320);
+const interleave = new Uint32Array(40320 * 70), standardRank = new Uint16Array(70 << 10);
 const permLow = new Uint8Array(40320), permHigh = new Uint8Array(40320);
 const selectors = combinationMasks.map(mask => [0, 1].flatMap(h => list(8, i => i).filter(i => Boolean(mask & (1 << i)) === !h)));
 const collapsed = new Uint8Array(495 * 495);
@@ -557,16 +543,53 @@ for (let a = 0; a < 40320; a++) {
     const s = selectors[k];
     const l = p[s[0]] + (p[s[1]] << 3) + (p[s[2]] << 6) + (p[s[3]] << 9);
     const r = p[s[4]] + (p[s[5]] << 3) + (p[s[6]] << 6) + (p[s[7]] << 9);
-    const packed = (setFour[l] * 24 + orderFour[l]) * 24 + orderFour[r];
+    const packed = (setFour[l] << 10) | (orderFour[l] << 5) | orderFour[r];
     interleave[a * 70 + k] = packed;
     if (k === 0)
       standardRank[packed] = a;
   }
 }
+// Distance between ordered images of four corners under phase-two turns.
+// A bridge must carry the four labels of its right endpoint to those of its left.
+const quadId = new Uint16Array(4096), quad = new Uint16Array(40320);
+const quadMoves = new Uint16Array(1680 * 10), quadDist = new Uint8Array(1680 * 1680);
+function buildQuadFilter() {
+  const tuples = [];
+  for (let i = 0; i < 40320; i++) {
+    const p = permutation(8, i), key = p[0] | (p[1] << 3) | (p[2] << 6) | (p[3] << 9);
+    if (!quadId[key]) {
+      tuples.push(p.slice(0,4));
+      quadId[key] = tuples.length;
+    }
+    quad[i] = quadId[key] - 1;
+  }
+  for (let j = 0; j < tuples.length; j++)
+    for (let k = 0; k < 10; k++) {
+      const m = turns[moves2[k]].cp, a = tuples[j];
+      quadMoves[j*10+k] = quadId[m[a[0]] | (m[a[1]]<<3) | (m[a[2]]<<6) | (m[a[3]]<<9)] - 1;
+    }
+  const queue = new Uint16Array(1680);
+  quadDist.fill(255);
+  for (let j = 0; j < 1680; j++) {
+    const row = j*1680;
+    quadDist[row+j] = 0;
+    queue[0] = j;
+    for (let at = 0, tail = 1; at < tail; at++) {
+      const src = queue[at], d = quadDist[row+src]+1;
+      for (let k = 0; k < 10; k++) {
+        const dest = quadMoves[src*10+k];
+        if (quadDist[row+dest] !== 255) continue;
+        quadDist[row+dest] = d;
+        queue[tail++] = dest;
+      }
+    }
+  }
+}
+buildQuadFilter();
 function relative8(a, b) {
-  const v = interleave[a * 70 + cornerSet[b]], hi = Math.floor(v / 24);
-  return standardRank[(Math.floor(hi / 24) * 24 + relative4[(hi % 24) * 24 + permLow[b]]) * 24 +
-    relative4[(v % 24) * 24 + permHigh[b]]];
+  const v = interleave[a * 70 + cornerSet[b]];
+  return standardRank[(v & ~1023) | (relative4[((v >> 5) & 31) * 24 + permLow[b]] << 5) |
+    relative4[(v & 31) * 24 + permHigh[b]]];
 }
 function eightEdges(u, d, m) {
   return edgeRank[(collapsed[Math.floor(u / 24) * 495 + Math.floor(m / 24)] * 24 + u % 24) * 24 + d % 24];
@@ -596,25 +619,30 @@ for (let i = 0; i < 11880; i++) {
     }
 }
 const swapUD = symmetries.map(s => s.faceNames[0] === 'D');
-// Store four deterministic group representatives per reachable shell coordinate.
-const RADIUS = 7, VARIANTS = 4;
+function shellEdges(sym, slot, mid) {
+  const u = groupSym[(sym*3)*11880 + wu[slot]], d = groupSym[(sym*3+1)*11880 + wd[slot]];
+  return eightEdges(swapUD[sym] ? d : u, swapUD[sym] ? u : d, mid);
+}
+// Retain distinct cubie permutations for each phase-one coordinate.
+const RADIUS = 7, VARIANTS = 8;
 const rowStart = new Uint32Array(64431);
 const twists = new Uint16Array(851311);
-let shellSize = 0;
+const shellSize = shellCodes.length;
+let shellEnd = 0;
 for (let c = 0; c < 64430; c++) {
-  rowStart[c] = shellSize;
-  for (let t = 0; t < 2187; t++)
-    if (packed(c * STRIDE + t) <= RADIUS)
-      twists[shellSize++] = t;
+  rowStart[c] = shellEnd;
+  const start = c * STRIDE;
+  while (shellEnd < shellSize && shellCodes[shellEnd] < start + STRIDE) {
+    twists[shellEnd] = shellCodes[shellEnd] - start;
+    shellEnd++;
+  }
 }
-rowStart[64430] = shellSize;
-if (shellSize !== twists.length)
-  throw Error('Phase-one sphere size');
+rowStart[64430] = shellEnd;
 // Sparse row bitmaps give constant-time membership and rank within the radius-seven sphere.
 const blockBase = new Uint32Array(64430);
-let blocks = 0;
+let blocks = 69;
 for (let c = 0; c < 64430; c++) {
-  blockBase[c] = blocks;
+  blockBase[c] = rowStart[c] === rowStart[c+1] ? 0 : blocks;
   if (rowStart[c] !== rowStart[c + 1])
     blocks += 69;
 }
@@ -660,22 +688,25 @@ function buildWords() {
         const sym = symProduct[j][canon], tw = twistSym[sym * 2187 + t], base = shellIndex(c, tw) * VARIANTS;
         if (words[base + VARIANTS - 1])
           continue;
-        let code = 1;
-        for (let k = 0; k < depth; k++)
-          code = 18 * code + symMove[sym][inverseMove(path[k])];
+        const corner = cpSym[sym * 40320 + cp], middle = groupSym[(sym * 3 + 2) * 11880 + mid];
+        const u = groupSym[(sym * 3) * 11880 + up], d = groupSym[(sym * 3 + 1) * 11880 + down];
+        const upper = swapUD[sym] ? d : u, lower = swapUD[sym] ? u : d;
         for (let k = base; k < base + VARIANTS; k++) {
-          if (words[k] === code)
-            break;
-          if (!words[k]) {
-            words[k] = code;
-            wordLength[k] = depth;
-            wc[k] = cpSym[sym * 40320 + cp];
-            wm[k] = groupSym[(sym * 3 + 2) * 11880 + mid];
-            const u = groupSym[(sym * 3) * 11880 + up], d = groupSym[(sym * 3 + 1) * 11880 + down];
-            wu[k] = swapUD[sym] ? d : u;
-            wd[k] = swapUD[sym] ? u : d;
-            break;
+          if (words[k]) {
+            if (wc[k] === corner && wm[k] === middle && wu[k] === upper && wd[k] === lower)
+              break;
+            continue;
           }
+          let code = 1;
+          for (let z = 0; z < depth; z++)
+            code = 18 * code + symMove[sym][inverseMove(path[z])];
+          words[k] = code;
+          wordLength[k] = depth;
+          wc[k] = corner;
+          wm[k] = middle;
+          wu[k] = upper;
+          wd[k] = lower;
+          break;
         }
       }
       return;
@@ -872,6 +903,8 @@ function toOriginal(path, index) {
   const moves = path.map(m => map.indexOf(m));
   return index < 3 ? moves : moves.reverse().map(inverseMove);
 }
+const crossMoves = axes.map((_,i) => axes.map((_,j) =>
+  allMoves.map(m => axisMoves[j][axisMoves[i].indexOf(m)])));
 // u and d track ordered upper and lower edge groups. The middle group (g)
 // and the corner permutation (c) complete the phase-two permutation state.
 function solve(cube) {
@@ -901,13 +934,18 @@ function solve(cube) {
     return -1;
   }
   function finish(v, depth, last) {
-    let c = v.c, [u, d, mid] = v.groups;
+    let c = v.c, mid = v.groups[2];
     for (let i = 0; i < depth; i++) {
       const m = path[i];
       c = cornerMove[c * 18 + m];
+      mid = groupMove[mid * 18 + m];
+    }
+    if (cornerMid[c * 24 + mid] + depth >= limit) return;
+    let u = v.groups[0], d = v.groups[1];
+    for (let i = 0; i < depth; i++) {
+      const m = path[i];
       u = groupMove[u * 18 + m];
       d = groupMove[d * 18 + m];
-      mid = groupMove[mid * 18 + m];
     }
     const e = mergeEdges[u * 24 + d % 24];
     const lower = Math.max(cornerMid[c * 24 + mid], edgeMid[e * 24 + mid], edgeCornerSet[e * 70 + cornerSet[c]]);
@@ -929,11 +967,14 @@ function solve(cube) {
         finish(v, depth, last);
       return;
     }
-    for (const m of nextMoves[last]) {
-      const nt = twistMove[t * 18 + m], nf = flipMove[f * 18 + m], ns = sliceMove[s * 18 + m];
+    const next = nextMoves[last];
+    for (let j = 0; j < next.length; j++) {
+      const m = next[j], nt = twistMove[t * 18 + m], nf = flipMove[f * 18 + m], ns = sliceMove[s * 18 + m];
       const nh = value1(nt, nf, ns);
-      if (nh >= left)
+      if (nh >= left) {
+        if (nh > left) j += 2 - m % 3;
         continue;
+      }
       path[depth] = m;
       phase1(v, nt, nf, ns, nh, depth + 1, left - 1, faceOf[m]);
       if (work > cap)
@@ -962,9 +1003,9 @@ function solve(cube) {
   }
   // For a fixed cube, right multiplication permutes twists within each edge row.
   // Iterate the smaller row and test its image in the other sphere.
-  if (limit > 14) {
+  if (limit > 16) {
     const pa = new Uint8Array(RADIUS), xb = new Uint8Array(RADIUS);
-    for (let axis = 0; axis < 3 && limit > 14; axis++) {
+    for (let axis = 0; axis < 3 && limit > 16; axis++) {
       const v = views[axis];
       const a = rightAction(v);
       const inv = new Uint16Array(2187);
@@ -983,7 +1024,7 @@ function solve(cube) {
         const map = normal ? forward : backward, off = (normal ? 16 * sa + sb : 16 * sb + sa) * 2187;
         const end = near + Math.min(na, nb), blockRow = blockBase[far];
         for (let n = near; n < end; n++) {
-          if (++tested > (limit <= 16 ? 2100000 : 3150000))
+          if (++tested > (limit <= 16 ? 2100000 : 4100000))
             break scan;
           const t = map[off + twists[n]];
           const block = blockRow + (t >> 5);
@@ -997,12 +1038,14 @@ function solve(cube) {
             const mm = a.g[groupSym[(rotA * 3 + 2) * 11880 + wm[ja]]];
             let ae = -1;
             for (let jb = bi; jb < bi + VARIANTS && words[jb]; jb++) {
-              if (++probes > 1000000)
+              if (++probes > 2100000)
                 break scan;
               const kb = wordLength[jb], remaining = limit - 1 - ka - kb;
               if (remaining < 0)
                 continue;
-              const c = relative8(cc, cpSym[rotB * 40320 + wc[jb]]);
+              const bc = cpSym[rotB * 40320 + wc[jb]];
+              if (quadDist[quad[cc] * 1680 + quad[bc]] > remaining) continue;
+              const c = relative8(cc, bc);
               const bm = groupSym[(rotB * 3 + 2) * 11880 + wm[jb]], g = relative4[(mm % 24) * 24 + bm % 24];
               if (cornerMid[c * 24 + g] > remaining)
                 continue;
@@ -1010,8 +1053,7 @@ function solve(cube) {
                 const ua = groupSym[(rotA * 3) * 11880 + wu[ja]], da = groupSym[(rotA * 3 + 1) * 11880 + wd[ja]];
                 ae = eightEdges(a.g[swapUD[rotA] ? da : ua], a.g[swapUD[rotA] ? ua : da], mm);
               }
-              const ub = groupSym[(rotB * 3) * 11880 + wu[jb]], db = groupSym[(rotB * 3 + 1) * 11880 + wd[jb]];
-              const be = eightEdges(swapUD[rotB] ? db : ub, swapUD[rotB] ? ub : db, bm), e = relative8(ae, be);
+              const e = relative8(ae, shellEdges(rotB, jb, bm));
               const lower = Math.max(cornerMid[c * 24 + g], edgeMid[e * 24 + g], edgeCornerSet[e * 70 + cornerSet[c]]);
               if (lower > remaining)
                 continue;
@@ -1026,36 +1068,98 @@ function solve(cube) {
               const seq = simplify([...xb.subarray(0, kb), ...path.subarray(0, res),
                 ...Array.from(pa.subarray(0, ka)).reverse().map(inverseMove)]);
               record(seq, v);
+              if (limit <= 16) break scan;
             }
           }
         }
       }
     }
   }
-  // Extend the other side beyond radius seven under a per-view probe budget.
-  if (limit > 14) {
+  // Resume each reduction depth and view at its next short-side root.
+  const cursor = new Uint32Array(6 * (MAX_REDUCTION - 10));
+  if (limit > 16) tighten(limit >= 18 ? 230000 : 150000, 16);
+  return { tailSearch, get length() { return limit; }, answer: () => best, tighten };
+
+  // The primary axis must enter phase two at the chosen depth. Both other
+  // axes must be able to finish within the remaining total solution length.
+  function tailSearch(budget) {
+    let used = 0, stop = 0;
+    function visit(v, mapB, mapC, t, f, s, tb, fb, sb, tc, fc, sc, depth, left, last) {
+      if (++used > stop) return;
+      if (!left) {
+        work = 0;
+        cap = Math.min(2048, stop - used);
+        finish(v, depth, last);
+        used += work;
+        return;
+      }
+      const room = limit - 2 - depth, next = nextMoves[last];
+      for (let j = 0; j < next.length; j++) {
+        const m = next[j], nt = twistMove[t*18+m], nf = flipMove[f*18+m], ns = sliceMove[s*18+m];
+        const h = value1(nt, nf, ns);
+        if (h >= left) {
+          if (h > left) j += 2 - m % 3;
+          continue;
+        }
+        if (h === 0 && left > 1 && left <= 5) continue;
+        const b = mapB[m], bt = twistMove[tb*18+b], bf = flipMove[fb*18+b], bs = sliceMove[sb*18+b];
+        if (room < 10 && value1(bt, bf, bs) > room) continue;
+        const c = mapC[m], ct = twistMove[tc*18+c], cf = flipMove[fc*18+c], cs = sliceMove[sc*18+c];
+        if (room < 10 && value1(ct, cf, cs) > room) continue;
+        path[depth] = m;
+        visit(v, mapB, mapC, nt, nf, ns, bt, bf, bs, ct, cf, cs, depth+1, left-1, faceOf[m]);
+        if (used > stop) return;
+      }
+    }
+    for (let len = 10; len <= Math.min(14, limit-4) && used < budget; len++) {
+      const start = used;
+      for (let i = 0; i < 6; i++) {
+        const v = views[i], a = i % 3, b = (a+1) % 3, c = (a+2) % 3;
+        const vb = views[i-a+b], vc = views[i-a+c];
+        if (v.h > len) continue;
+        stop = Math.min(budget, used + Math.ceil((budget-start)/6));
+        visit(v, crossMoves[a][b], crossMoves[a][c], v.t, v.f, v.s,
+          vb.t, vb.f, vb.s, vc.t, vc.f, vc.s, 0, len, 6);
+        if (used >= budget || limit <= 16) return Math.min(used, budget);
+      }
+    }
+    return Math.min(used, budget);
+  }
+  function tighten(budgetPerView, stopLength = 14) {
+    let used = 0;
+    if (!budgetPerView || limit <= stopLength) return used;
     const pre = new Uint8Array(16), pa = new Uint8Array(RADIUS), xb = new Uint8Array(RADIUS);
     for (const v of views) {
+      if (limit <= stopLength) break;
       const a = rightAction(v);
-      let effort = 0, quota = ASYM_BUDGET;
+      let effort = 0, quota = budgetPerView;
       function search(t, f, s, depth, left, last, ai, sa) {
         if (++effort > quota)
           return;
         if (left > RADIUS) {
           for (const m of nextMoves[last]) {
             const nt = twistMove[t * 18 + m], nf = flipMove[f * 18 + m], ns = sliceMove[s * 18 + m];
-            const nh = value1(nt, nf, ns);
-            if (nh >= left)
-              continue;
-            pre[depth] = m;
-            search(nt, nf, ns, depth + 1, left - 1, faceOf[m], ai, sa);
+            if (left === 8) {
+              const cs = rawClass[(ns << 11) + nf], c = cs >> 4, sym = cs & 15;
+              const t = twistSym[sym * 2187 + nt], block = blockBase[c] + (t >> 5);
+              if (!(member[block] & (1 << (t & 31)))) continue;
+              pre[depth] = m;
+              if (++effort > quota) break;
+              joinWords(rankBit(block,t)*VARIANTS, sym, ai, sa, depth+1);
+            } else {
+              if (left <= 9 && value1(nt,nf,ns) >= left) continue;
+              pre[depth] = m;
+              search(nt,nf,ns,depth+1,left-1,faceOf[m],ai,sa);
+            }
             if (effort > quota)
               break;
           }
           return;
         }
         const cs = rawClass[(s << 11) + f], cb = cs >> 4, sb = cs & 15;
-        const bi = shellIndex(cb, twistSym[sb * 2187 + t]) * VARIANTS;
+        joinWords(shellIndex(cb, twistSym[sb * 2187 + t]) * VARIANTS, sb, ai, sa, depth);
+      }
+      function joinWords(bi, sb, ai, sa, depth) {
         const rotA = symInverse[sa], rotB = symInverse[sb];
         for (let ja = ai; ja < ai + VARIANTS && words[ja]; ja++) {
           const ka = wordLength[ja];
@@ -1073,7 +1177,9 @@ function solve(cube) {
             const kb = wordLength[jb], remaining = limit - 1 - depth - ka - kb;
             if (remaining < 0)
               continue;
-            const c = relative8(cc, cpSym[rotB * 40320 + wc[jb]]);
+            const bc = cpSym[rotB * 40320 + wc[jb]];
+              if (quadDist[quad[cc] * 1680 + quad[bc]] > remaining) continue;
+              const c = relative8(cc, bc);
             const bm = groupSym[(rotB * 3 + 2) * 11880 + wm[jb]], g = relative4[(mm % 24) * 24 + bm % 24];
             if (cornerMid[c * 24 + g] > remaining)
               continue;
@@ -1087,8 +1193,7 @@ function solve(cube) {
               }
               ae = eightEdges(u, d, mm);
             }
-            const ub = groupSym[(rotB * 3) * 11880 + wu[jb]], db = groupSym[(rotB * 3 + 1) * 11880 + wd[jb]];
-            const be = eightEdges(swapUD[rotB] ? db : ub, swapUD[rotB] ? ub : db, bm), e = relative8(ae, be);
+            const e = relative8(ae, shellEdges(rotB, jb, bm));
             if (edgeMid[e * 24 + g] > remaining || edgeCornerSet[e * 70 + cornerSet[c]] > remaining)
               continue;
             work = 0;
@@ -1105,10 +1210,12 @@ function solve(cube) {
         }
       }
       for (let total = 11; total <= MAX_REDUCTION; total++) {
-        const budget = limit <= 16 ? 210000 : ASYM_BUDGET;
+        const budget = budgetPerView;
         const allowance = Math.floor(budget / (MAX_REDUCTION - 10));
         quota = Math.min(budget, Math.max(effort + allowance, (total - 10) * allowance));
-        for (let j = 0; j < short.rows.length && effort <= quota; j++) {
+        const group = (total-11)*6+v.index;
+        let j = cursor[group];
+        for (; j < short.rows.length && effort <= quota; j++) {
           const k = short.dist[j], left = total - k;
           if (left <= RADIUS)
             continue;
@@ -1119,18 +1226,41 @@ function solve(cube) {
           const key = short.entries[j];
           search(t, f, s, 0, left, 6, (key >> 4) * VARIANTS, key & 15);
         }
+        cursor[group] = j;
+        if (limit <= stopLength) break;
       }
+      used += Math.min(effort,budgetPerView);
     }
+    return used;
   }
-  return best;
 }
 const input = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const output = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-for (const id of readdirSync(input).sort()) {
+const cases = readdirSync(input).sort().map(id => {
   const cube = Cube.fromFacelets(readFileSync(join(input, id, 'cube.txt'), 'utf8').trim());
   if (cube === null)
     throw Error('Invalid cube ' + id);
-  const candidate = solve(cube);
+  return { id, cube, search: solve(cube) };
+});
+// Stable sorting preserves input ID order for equal lengths.
+const priority = cases.slice().sort((a, b) => b.search.length - a.search.length);
+// Each normalized asymmetric unit buys one probe in each of six views.
+let pool = cases.length * 240000, tailPool = cases.length * 580000;
+const weight = n => n >= 19 ? 5 : n === 18 ? 2 : n === 17 ? 0.65 : 0;
+for (let i=0; i<priority.length; i++) {
+  const search = priority[i].search, w = weight(search.length);
+  if (!w) continue;
+  const rest = priority.slice(i).reduce((n,item) => n + weight(item.search.length),0);
+  const share = Math.min(1900000,Math.floor(pool*w/rest));
+  pool -= search.tighten(share, 16) / 6;
+  if (search.length >= 18) {
+    const cap = search.length >= 19 ? 2800000 : 550000;
+    const nodes = Math.min(cap,Math.floor(tailPool*w/rest));
+    tailPool -= search.tailSearch(nodes);
+  }
+}
+for (const { id, cube, search } of cases) {
+  const candidate = search.answer();
   const solution = cube.clone().apply(candidate).isSolved() ? candidate : guaranteedSolution(makeView(cube, 0));
   mkdirSync(join(output, id), { recursive: true });
   writeFileSync(join(output, id, 'solution.txt'), solution.map(moveName).join(' ') + '\n');
